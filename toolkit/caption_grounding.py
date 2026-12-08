@@ -2,16 +2,25 @@
 
 Model independent: a captioner writes its caption, asks its model
 ``build_grounding_prompt(caption)`` about the same image, and hands the reply to
-``parse_grounding_response``. The result is saved as the caption file:
+``parse_grounding_response``. The masks go in a boxes file next to the caption file,
+named after it: image.txt -> image.boxes.txt, image.caption -> image.boxes.caption.
+The caption file stays the plain caption. One line per located part of the caption,
+only the lists:
 
-    {"caption": "A blue bird flying over two people",
-     "masks": [[[1, 2], [410, 80, 620, 260]],
-               [[5, 6], [50, 600, 480, 980], [520, 610, 940, 990]]]}
+    [1, 2], [410, 80, 620, 260]
+    [5, 6], [50, 600, 480, 980], [520, 610, 940, 990]
+    [8, 9], [100, 100, 300, 120, 280, 400, 90, 380]
 
-masks: one entry per located part of the caption. [first, last] are word positions in
-``caption.split()``, counted from 0, both included. Every list after it is a box
-[x1, y1, x2, y2] on a 0-1000 scale of the image, origin top left (the order Qwen VL
-models answer in). A range that names several things has one box per thing.
+[first, last] are word positions in ``caption.split()``, counted from 0, both
+included. Every list after it is a shape on a 0-1000 scale of the image, origin top
+left: four numbers are a box [x1, y1, x2, y2] (the order Qwen VL models answer in),
+six or more are a polygon [x1, y1, x2, y2, x3, y3, ...]. A range that names several
+things has one shape per thing.
+
+A model that sets ``use_caption_boxes`` gets a caption and its boxes file from the
+dataloader as one string, the same one a grounded sample prompt is:
+
+    {"caption": "A blue bird flying over two people", "masks": [[[1, 2], [410, 80, 620, 260]], ...]}
 
 The prompt shows the caption with each word's position written before it and asks
 for the answer in the shape Qwen VL models are trained to ground in, with the caption
@@ -21,6 +30,7 @@ asked for a shape of their own they break it.
 """
 
 import json
+import os
 import re
 
 GROUNDING_PROMPT = """Here is a caption of this image. Each word has its position number written before it:
@@ -48,15 +58,15 @@ FULL_IMAGE_AREA = 0.95
 MIN_BOX_SIDE = 30
 
 _NUMBER = r"\s*(-?\d+(?:\.\d+)?)\s*"
-_BOX_RE = re.compile(r'"bbox(?:_2d)?"\s*:\s*\[' + ",".join([_NUMBER] * 4) + r"\]")
-_LABEL_RE = re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"')
+# a label, or a box: any list of four numbers, with or without its key
+_EVENT_RE = re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"|\[' + ",".join([_NUMBER] * 4) + r"\]")
 # a label word, with its position when the model wrote one
 _LABEL_WORD_RE = re.compile(r"(?:(\d+):\s*)?(\S+)")
 
 
 def caption_from_file_text(text: str) -> str:
     """The caption inside a caption file's text: the text itself, or the "caption" of
-    a grounded caption file, so a grounded file can be grounded again."""
+    a grounded prompt (the caption files of before the boxes file)."""
     text = (text or "").strip()
     if text.startswith("{"):
         try:
@@ -111,35 +121,108 @@ def _label_range(label: str, plain_words: list):
 def parse_grounding_response(text: str, caption: str) -> list:
     """A model's answer to the grounding prompt -> masks for ``caption``, cleaned.
 
-    Every item is read on its own, from its opening brace: an answer cut off at the
-    token limit or one broken item costs only that item, and items closed with the
-    wrong bracket still count. Dropped: labels that are not words of the caption, boxes
-    with a side under MIN_BOX_SIDE, boxes over the whole image. Boxes are clamped to
-    0-1000 with their corners put in order; boxes of the same range are merged into
-    one entry.
+    The answer is read as labels and boxes in the order they are written, not as JSON:
+    a box belongs to the label before it (to the label after it when the answer starts
+    with a box). That reads every shape models give the items: closed with the wrong
+    bracket, one label with many boxes, one object with the label and box keys
+    repeated, cut off at the token limit. Dropped: labels that are not words of the
+    caption (with their boxes), boxes with a side under MIN_BOX_SIDE, boxes over the
+    whole image. Boxes are clamped to 0-1000 with their corners put in order; boxes of
+    the same range are merged into one entry.
     """
     plain_words = [_plain(word) for word in caption.split()]
+    events = [(match.group(1), match.groups()[1:]) for match in _EVENT_RE.finditer(text or "")]
+    box_first = bool(events) and events[0][0] is None
     merged = {}
-    for item in (text or "").split("{")[1:]:
-        box, label = _BOX_RE.search(item), _LABEL_RE.search(item)
-        if not box or not label:
+    span, waiting = None, []
+    for label, numbers in events:
+        if label is None and box_first:
+            waiting.append(numbers)
             continue
-        try:
-            label = json.loads(f'"{label.group(1)}"')
-        except json.JSONDecodeError:
-            label = label.group(1)
-        span = _label_range(label, plain_words)
+        if label is None:
+            boxes = [numbers]
+        else:
+            try:
+                label = json.loads(f'"{label}"')
+            except json.JSONDecodeError:
+                pass
+            span = _label_range(label, plain_words)
+            boxes, waiting = waiting, []
         if span is None:
             continue
-        x1, y1, x2, y2 = (min(max(round(float(value)), 0), BOX_SCALE) for value in box.groups())
-        box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
         kept = merged.setdefault(span, [])
-        width, height = box[2] - box[0], box[3] - box[1]
-        if min(width, height) >= MIN_BOX_SIDE and width * height < FULL_IMAGE_AREA * BOX_SCALE * BOX_SCALE and box not in kept:
-            kept.append(box)
+        for numbers in boxes:
+            x1, y1, x2, y2 = (min(max(round(float(value)), 0), BOX_SCALE) for value in numbers)
+            box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
+            width, height = box[2] - box[0], box[3] - box[1]
+            if min(width, height) >= MIN_BOX_SIDE and width * height < FULL_IMAGE_AREA * BOX_SCALE * BOX_SCALE and box not in kept:
+                kept.append(box)
     return [[[first, last], *boxes] for (first, last), boxes in merged.items() if boxes]
 
 
 def format_grounding_caption(caption: str, masks: list) -> str:
-    """The caption file's content."""
+    """A caption and its masks as one string: a grounded prompt."""
     return json.dumps({"caption": caption, "masks": masks}, ensure_ascii=False, separators=(",", ":"))
+
+
+_LIST_RE = re.compile(r"\[([^\[\]]*)\]")
+_LIST_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def is_shape(numbers) -> bool:
+    """A box (four numbers) or a polygon (three or more points)."""
+    return len(numbers) == 4 or (len(numbers) >= 6 and len(numbers) % 2 == 0)
+
+
+def shape_bounds(shape) -> list:
+    """[x1, y1, x2, y2] around a box or a polygon."""
+    xs, ys = shape[0::2], shape[1::2]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def boxes_path(caption_path: str) -> str:
+    """The boxes file of a caption file: image.txt -> image.boxes.txt"""
+    stem, ext = os.path.splitext(caption_path)
+    return f"{stem}.boxes{ext}"
+
+
+def format_boxes(masks: list) -> str:
+    """The content of a boxes file."""
+    return "\n".join(", ".join("[" + ", ".join(f"{number:g}" for number in part) + "]" for part in mask) for mask in masks)
+
+
+def parse_boxes(text: str) -> list:
+    """The masks of a boxes file. It is read as number lists in the order written,
+    whatever the line breaks and brackets around them: a list of two starts a word
+    range, and every shape after it is that range's."""
+    masks = []
+    for match in _LIST_RE.finditer(text or ""):
+        numbers = [float(number) for number in _LIST_NUMBER_RE.findall(match.group(1))]
+        numbers = [int(number) if number.is_integer() else number for number in numbers]
+        if len(numbers) == 2:
+            masks.append([[int(numbers[0]), int(numbers[1])]])
+        elif masks and is_shape(numbers):
+            masks[-1].append(numbers)
+    return [mask for mask in masks if len(mask) > 1]
+
+
+def read_boxes(caption_path: str) -> list:
+    """The masks of a caption file's boxes file; [] when there is none."""
+    try:
+        with open(boxes_path(caption_path), "r", encoding="utf-8") as f:
+            return parse_boxes(f.read())
+    except OSError:
+        return []
+
+
+def write_boxes(caption_path: str, masks: list):
+    """Write a caption file's boxes file. With no masks it is written empty: it says
+    the caption was looked at."""
+    with open(boxes_path(caption_path), "w", encoding="utf-8") as f:
+        f.write(format_boxes(masks))
+
+
+def caption_with_boxes(caption: str, caption_path: str) -> str:
+    """The caption, as a grounded prompt when its boxes file has masks."""
+    masks = read_boxes(caption_path)
+    return format_grounding_caption(caption_from_file_text(caption), masks) if masks else caption
